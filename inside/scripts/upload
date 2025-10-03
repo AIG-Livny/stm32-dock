@@ -1,0 +1,4 @@
+upload)
+    container_create
+    docker exec $CONTAINER bash -c "$OPENOCD_CONFIG -c 'flash write_image erase /project/bin/firmware.bin 0x08000000' -c reset -c shutdown"
+    ;;

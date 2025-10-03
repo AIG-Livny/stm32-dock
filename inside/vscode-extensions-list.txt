@@ -1,0 +1,4 @@
+ms-vscode.cpptools
+mcu-debug.debug-tracker-vscode
+marus25.cortex-debug
+ms-python.debugpy

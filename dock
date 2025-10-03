@@ -1,0 +1,208 @@
+#!/bin/bash
+
+set -e
+
+DIR=$(dirname $(readlink -f $0))
+
+source $DIR/config
+
+IMAGE_NAME=$PREFIX-image
+
+# Генератор номера экземляра
+INSTANCE_NO_LEN=5
+instance_no_generator(){
+  date +%s%N | cut -c 7-11
+}
+
+make_env(){
+  envsubst < $DIR/environment_template > $DIR/inside/environment
+}
+
+make_image(){
+  CONTAINER=$PREFIX-image-builder
+
+  # Чистим от старых контейнеров
+  docker rm -f $CONTAINER > /dev/null 2>&1 || true
+  docker rmi $IMAGE > /dev/null 2>&1 || true
+
+  make_env
+
+  # Запускаем контейнер, чтобы из него сделать образ
+  docker run -dt \
+    -v $DIR/inside:$INSIDE_PATH \
+    --name $CONTAINER \
+    -e INSIDE_PATH=$INSIDE_PATH \
+    -l $PREFIX \
+    $IMAGE_BASE
+
+ # VSCODE_COMMIT=$(code --version | sed -n '2p')
+  VSCODE_COMMIT=6f17636121051a53c88d3e605c491d22af2ba755
+
+  # Запускаем сборку образа
+  docker exec $CONTAINER bash -c \
+    "$INSIDE_PATH/make-image.sh $DOCK_USER $DOCK_PASS $DOCK_UID $DOCK_GID $VSCODE_COMMIT"
+
+  # Создаём образ, удаляем контейнер
+  docker commit $CONTAINER $IMAGE_NAME
+  docker rm -f $CONTAINER
+}
+
+run_instance(){
+  # Собрать образ, если его нет
+  if [ -z "$(docker images -q $IMAGE_NAME 2> /dev/null)" ]; then
+    make_image
+  fi
+
+  # Генерируем номер
+  INSTANCE_NO=$(instance_no_generator)
+
+  CONTAINER=$PREFIX-$INSTANCE_NO
+
+  declare -a docker_run_args=()
+
+  docker_run_args+=(
+    "run"
+    "-dt"
+    "--name" "$CONTAINER"
+    "-e" "HOST_APP_PATH=$PWD"
+    "-h" "$CONTAINER"
+    "-p" "0:22"
+    "-v" "$PWD:$APP_SRC_PATH"
+    "-v" "$DIR/inside:$INSIDE_PATH"
+    "--privileged"
+    "-l" "$PREFIX.instance=$INSTANCE_NO"
+    "-l" "$PREFIX.path=$PWD"
+  )
+
+  # SSH agent для доступа к gitlab
+  if [[ -n "$SSH_AUTH_SOCK" ]]; then
+    docker_run_args+=(
+      "-v" "$SSH_AUTH_SOCK:/ssh-agent"
+      "-e" "SSH_AUTH_SOCK=/ssh-agent"
+    )
+  fi
+
+  ENV_ID=$(docker "${docker_run_args[@]}" "$IMAGE_NAME")
+
+  docker exec $ENV_ID bash -c "$INSIDE_PATH/start.sh $DOCK_USER"
+}
+
+# Получить полный номер экземпляра из его части или по пути APP_NAME на хосте
+get_no(){
+  if [ -z $1 ]; then
+    echo "Argument missing" >&2
+    return 1
+  fi
+
+  # Если в строке только цифры
+  if echo "$1" | grep -Eq '^[0-9]+$'; then
+    DOCK_NAME=$(docker container ls -a \
+      --format "{{.Names}}" \
+      --filter label=$PREFIX.instance \
+      --filter name=$PREFIX | grep \\-$1) || true
+    if [ $(echo "$DOCK_NAME" | wc -l) -gt 1 ]; then
+      echo number is ambigous: $DOCK_NAME >&2
+      return 1
+    fi
+
+  else
+
+    DOCK_NAME=$(docker container ls -a \
+      --format "{{.Names}}" \
+      --filter label=$PREFIX.path=$(realpath $1) \
+      --filter name=$PREFIX
+      )
+    if [ $(echo "$DOCK_NAME" | wc -l) -gt 1 ]; then
+      echo path is ambigous: $DOCK_NAME >&2
+      return 1
+    fi
+  fi
+
+  if [ -z "$DOCK_NAME" ]; then
+    echo "Instance not found" >&2
+    return 1
+  fi
+
+  echo "${DOCK_NAME: -$INSTANCE_NO_LEN}"
+}
+
+open_terminal(){
+  NO=$(get_no $1)
+  CONTAINER=$PREFIX-$NO
+  docker exec -it -u $DOCK_USER $CONTAINER bash -c "source /etc/environment && bash"
+}
+
+case "$1" in
+  list)
+    LIST=$(docker ps -a --filter label=$PREFIX.path -q)
+    if [ -z "$LIST" ]; then
+      exit 0
+    fi
+    FORMAT="{{.Name}}   {{index .Config.Labels \"$PREFIX.path\"}}   {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}   {{range \$port, \$bindings := .NetworkSettings.Ports}}{{\$port}}:{{if \$bindings}}{{(index \$bindings 0).HostPort}}{{end}} {{end}}"
+    docker inspect --format "$FORMAT" $(docker ps -a --filter label=$PREFIX.path -q)
+    ;;
+  clean)
+    LIST=$(docker ps -a --filter label=$PREFIX.instance -q)
+    if [ -z "$LIST" ]; then
+      exit 0
+    fi
+    docker rm -f $LIST
+    ;;
+  kill)
+    NO=$(get_no $2)
+    LIST=$(docker ps --filter name=$NO -q)
+    if [ -z "$LIST" ]; then
+      exit 0
+    fi
+    docker rm -f $LIST
+    ;;
+  term)
+    open_terminal $2
+    ;;
+  makeenv)
+    make_env
+    ;;
+  makeimg)
+    make_image
+    ;;
+  ins)
+    run_instance
+    open_terminal $INSTANCE_NO
+    ;;
+  exec)
+    NO=$(get_no $2)
+    docker exec -i -u $DOCK_USER $PREFIX-$NO bash -c "source etc/environment && $3"
+    ;;
+  dexec)
+    NO=$(get_no $2)
+    docker exec -d -u $DOCK_USER $PREFIX-$NO bash -c "source etc/environment && $3"
+    ;;
+  getno)
+    get_no $2
+    ;;
+  getname)
+    NO=$(get_no $2)
+    echo "$PREFIX-$NO"
+    ;;
+  getip)
+    NO=$(get_no $2)
+    docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $PREFIX-$NO
+    ;;
+  upgrade)
+    NO=$(get_no $2)
+    LIST=$(docker ps --filter name=$NO -q)
+    if [ -z "$LIST" ]; then
+      exit 1
+    fi
+    docker commit $LIST $IMAGE_NAME
+    ;;
+  add-stlink-rules)
+    echo 'ATTRS{idVendor}=="0483", ATTRS{idProduct}=="3748", MODE="0666", GROUP="plugdev"' > /etc/udev/rules.d/99-stlink.rules
+    udevadm control --reload-rules
+    udevadm trigger
+    ;;
+  *)
+    echo 'Unknowd command' 2>&1
+    exit 1
+    ;;
+esac

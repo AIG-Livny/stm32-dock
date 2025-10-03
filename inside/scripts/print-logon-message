@@ -1,0 +1,5 @@
+#!/bin/sh
+
+echo Host path: $HOST_APP_PATH
+echo Container IP: $(hostname -I)
+git log --oneline -1
