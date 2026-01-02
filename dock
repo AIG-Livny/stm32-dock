@@ -39,7 +39,7 @@ make_image(){
 
   # Запускаем сборку образа
   docker exec $CONTAINER bash -c \
-    "$INSIDE_PATH/make-image.sh $DOCK_USER $DOCK_PASS $DOCK_UID $DOCK_GID $VSCODE_COMMIT"
+    "$INSIDE_PATH/make-image.sh '$DOCK_USER' '$DOCK_PASS' '$DOCK_UID' '$DOCK_GID' '$VSCODE_COMMIT'"
 
   # Создаём образ, удаляем контейнер
   docker commit $CONTAINER $IMAGE_NAME
@@ -77,13 +77,14 @@ run_instance(){
   if [[ -n "$SSH_AUTH_SOCK" ]]; then
     docker_run_args+=(
       "-v" "$SSH_AUTH_SOCK:/ssh-agent"
-      "-e" "SSH_AUTH_SOCK=/ssh-agent"
     )
   fi
 
   ENV_ID=$(docker "${docker_run_args[@]}" "$IMAGE_NAME")
+  PORTS=$(docker port $ENV_ID | tr '\n' ' ')
 
-  docker exec $ENV_ID bash -c "$INSIDE_PATH/start.sh $DOCK_USER"
+
+  docker exec $ENV_ID bash -c "$INSIDE_PATH/start.sh '$DOCK_USER' '$SSH_AUTH_SOCK'  '$PORTS'"
 }
 
 # Получить полный номер экземпляра из его части или по пути APP_NAME на хосте
